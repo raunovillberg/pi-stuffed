@@ -258,3 +258,10 @@ hs_err_pid*
 # End of https://www.toptal.com/developers/gitignore/api/webstorm,androidstudio,xcode
 .idea/firebender
 .DS_Store
+
+# Mirko extract output
+*.epub
+epub_pages/
+
+# Python cache
+__pycache__/
