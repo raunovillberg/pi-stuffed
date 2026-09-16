@@ -6,6 +6,7 @@ Stuff for the [pi Coding Agent](https://github.com/badlogic/pi-mono/tree/main/pa
 
 | Extension | Description |
 |-----------|-------------|
+| [`auto-gate.ts`](extensions/auto-gate.ts) | Claude Code auto-mode-style gate: dangerous bash commands (same patterns as `permission-gate` — `rm -rf`, `sudo`, `chmod/chown 777`) are verified by a cheap LLM instead of prompting the user. Verifier model defaults to `zai/glm-5.3-flash` (built-in Z.AI coding-plan provider); configure via `PI_AUTO_GATE_MODEL` (`provider/model-id`) and `PI_AUTO_GATE_TIMEOUT_MS`. If the verifier is unavailable (missing model/auth, timeout, unparseable response) it fails safe: asks the user when a UI exists, otherwise blocks. Don't enable together with `permission-gate`. |
 | [`status-line-timed.ts`](extensions/status-line-timed.ts) | A tiny extension of the original [status-line](https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/examples/extensions/status-line.ts) that adds timestamps to the status bar. Shows when each turn completed (e.g., "09:36:42 ✓ Turn 23 complete") so you know exactly when you left off. Timestamps are static and don't auto-refresh. |
 | [`reddit.ts`](extensions/reddit.ts) | Fetch Reddit posts: /reddit subreddit [hot, new, top, rising] limit. Note: likely blocked with a lot of LLM-s. ![video of the extension in action](https://github.com/user-attachments/assets/32f66d88-da88-4c41-836d-407f48300255) |
 
