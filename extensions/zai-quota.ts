@@ -79,16 +79,61 @@ function keyHash(key: string): string {
 	return createHash("sha256").update(key).digest("hex").slice(0, 16);
 }
 
-/** The cache is valid for one poll interval; a malformed or foreign-keyed file counts as absent. */
-function readSharedCache(hash: string, maxAgeMs: number): QuotaSnapshot | undefined {
+/** A cache older than this is ignored even for stale-while-revalidate. */
+const MAX_STALE_MS = 60 * 60_000;
+/** Concurrent sessions that all find the cache stale wait a random slice of this before fetching, then re-read it. */
+const FETCH_JITTER_MS = 1_500;
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Sessions started together would otherwise tick and fetch in lockstep forever;
+ * each session spreads its interval by ±15% so they drift apart.
+ */
+function jitteredInterval(baseMs: number): number {
+	return Math.round(baseMs * (1 + (Math.random() * 0.3 - 0.15)));
+}
+
+/** Fresh within one poll interval; stale (served while revalidating) up to MAX_STALE_MS; absent otherwise. */
+function readSharedCache(hash: string, maxAgeMs: number): { snapshot: QuotaSnapshot; fresh: boolean } | undefined {
 	try {
 		const parsed = JSON.parse(fs.readFileSync(cachePath(), "utf8")) as Partial<CacheFile>;
 		if (parsed.version !== CACHE_VERSION || parsed.keyHash !== hash || !parsed.snapshot || !Array.isArray(parsed.snapshot.limits)) return undefined;
 		const age = Date.now() - parsed.snapshot.at;
-		return Number.isFinite(age) && age >= 0 && age < maxAgeMs ? parsed.snapshot : undefined;
+		if (!Number.isFinite(age) || age < 0 || age >= MAX_STALE_MS) return undefined;
+		return { snapshot: parsed.snapshot, fresh: age < maxAgeMs };
 	} catch {
 		return undefined;
 	}
+}
+
+/** A fetch in progress, as { pid, at }; older than LOCK_TTL_MS means the fetcher died and the lock is ignored. */
+const LOCK_TTL_MS = 20_000;
+/** How long a session that found someone else fetching waits for the shared result before fetching itself. */
+const LOCK_WAIT_MS = 10_000;
+
+function lockPath(): string {
+	return `${cachePath()}.lock`;
+}
+
+function readLock(): boolean {
+	try {
+		const parsed = JSON.parse(fs.readFileSync(lockPath(), "utf8")) as { at?: unknown };
+		const age = Date.now() - Number(parsed.at);
+		return Number.isFinite(age) && age >= 0 && age < LOCK_TTL_MS;
+	} catch {
+		return false;
+	}
+}
+
+function writeLock(): void {
+	try { fs.writeFileSync(lockPath(), JSON.stringify({ pid: process.pid, at: Date.now() })); } catch { /* the lock is an optimization */ }
+}
+
+function clearLock(): void {
+	try { fs.unlinkSync(lockPath()); } catch { /* ignore */ }
 }
 
 /** Best-effort atomic write; a failed write only costs another fetch. */
@@ -236,9 +281,44 @@ export default function (pi: ExtensionAPI) {
 			const key = await resolveKey(ctx);
 			if (!key) throw new Error("no Z.ai key (env ZAI_API_KEY or Pi's stored zai credential)");
 			const intervalMs = Number(env("ZAI_QUOTA_REFRESH_MS") ?? DEFAULT_REFRESH_MS);
-			const shared = cacheEnabled() && !force ? readSharedCache(keyHash(key), intervalMs) : undefined;
-			snapshot = shared ?? { ...(await fetchQuotaWith(key)), at: Date.now() };
-			if (!shared && cacheEnabled()) writeSharedCache(keyHash(key), snapshot);
+			const hash = keyHash(key);
+			const useCache = cacheEnabled() && !force;
+			if (useCache) {
+				const cached = readSharedCache(hash, intervalMs);
+				if (cached?.fresh) {
+					snapshot = cached.snapshot;
+					error = undefined;
+					return;
+				}
+				// Stale-while-revalidate: show the stale number now, and let only one of several
+				// simultaneous sessions fetch by waiting a random slice and re-reading the cache.
+				if (cached) snapshot = cached.snapshot;
+				await sleep(Math.floor(Math.random() * FETCH_JITTER_MS));
+				const rechecked = readSharedCache(hash, intervalMs);
+				if (rechecked?.fresh) {
+					snapshot = rechecked.snapshot;
+					error = undefined;
+					return;
+				}
+				// Someone else is fetching (a cold start has no cache to re-read yet): wait for their result.
+				const deadline = Date.now() + LOCK_WAIT_MS;
+				while (readLock() && Date.now() < deadline) {
+					await sleep(200);
+					const theirs = readSharedCache(hash, intervalMs);
+					if (theirs?.fresh) {
+						snapshot = theirs.snapshot;
+						error = undefined;
+						return;
+					}
+				}
+			}
+			if (cacheEnabled()) writeLock();
+			try {
+				snapshot = { ...(await fetchQuotaWith(key)), at: Date.now() };
+				if (cacheEnabled()) writeSharedCache(hash, snapshot);
+			} finally {
+				if (cacheEnabled()) clearLock();
+			}
 			error = undefined;
 		} catch (e) {
 			error = e instanceof Error ? e.message : String(e);
@@ -269,7 +349,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		await refresh(ctx);
-		timer = setInterval(() => void refresh(ctx), Number(env("ZAI_QUOTA_REFRESH_MS") ?? DEFAULT_REFRESH_MS));
+		timer = setInterval(() => void refresh(ctx), jitteredInterval(Number(env("ZAI_QUOTA_REFRESH_MS") ?? DEFAULT_REFRESH_MS)));
 		ticker = setInterval(() => render(ctx), 60_000);
 	});
 
