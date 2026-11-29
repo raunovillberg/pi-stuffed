@@ -81,11 +81,7 @@ function projectName(cwd: string): string {
 }
 
 function footerText(cwd: string, model?: string): string {
-	const parts = [cwd];
-	if (model) parts.push(model);
-	const terminal = process.env.HC_TERMINAL_ID;
-	if (terminal) parts.push(`herdr ${terminal}`);
-	return parts.join(" · ");
+	return [model, cwd].filter(Boolean).join(" · ");
 }
 
 export default function (pi: ExtensionAPI): void {
@@ -99,7 +95,7 @@ export default function (pi: ExtensionAPI): void {
 		if (!config) return;
 		const name = projectName(ctx.cwd);
 		await send(config, {
-			title: `Pi finished — ${name}`,
+			title: name,
 			description: text,
 			color: GREEN,
 			footer: { text: footerText(ctx.cwd, event.message.provider ? `${event.message.provider}/${event.message.model}` : undefined) },
@@ -116,7 +112,7 @@ export default function (pi: ExtensionAPI): void {
 				return;
 			}
 			const ok = await send(config, {
-				title: `Pi test ping — ${projectName(ctx.cwd)}`,
+				title: `${projectName(ctx.cwd)} — test ping`,
 				description: "If you can read this, the webhook works.",
 				color: BLUE,
 				footer: { text: footerText(ctx.cwd) },
