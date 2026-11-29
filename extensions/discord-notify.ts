@@ -15,7 +15,21 @@ const CONFIG_FILE = process.env.DISCORD_NOTIFY_CONFIG ?? path.join(os.homedir(),
 const MAX_TEXT_CHARS = 1900; // Discord's hard limit is 2000 per embed description
 const FETCH_TIMEOUT_MS = 10_000;
 const GREEN = 0x2ecc71;
+const ORANGE = 0xe67e22;
+const RED = 0xe74c3c;
 const BLUE = 0x3498db;
+
+/** Emitted on `process` by other extensions (e.g. the askuserquestion fork) when the agent waits on the human. */
+type AttentionEvent =
+	| { kind: "question"; cwd: string; questions: QuestionSummary[]; timeoutMs: number }
+	| { kind: "question-timeout"; cwd: string; questions: QuestionSummary[] };
+
+interface QuestionSummary {
+	header: string;
+	question: string;
+	options: string[];
+	multiSelect: boolean;
+}
 
 interface Config {
 	webhookUrl: string;
@@ -84,7 +98,49 @@ function footerText(cwd: string, model?: string): string {
 	return [model, cwd].filter(Boolean).join(" · ");
 }
 
+function formatQuestions(questions: QuestionSummary[]): string {
+	return questions
+		.map((q, i) => {
+			const lines = q.options.map((o) => `• ${o}`);
+			return [`**${i + 1}. ${q.header}**${q.multiSelect ? " _(multi)_" : ""}`, q.question, ...lines].join("\n");
+		})
+		.join("\n\n");
+}
+
+function formatTimeout(timeoutMs: number): string {
+	if (timeoutMs <= 0) return "waits for an answer";
+	const total = Math.round(timeoutMs / 1000);
+	return `no answer in ${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+}
+
 export default function (pi: ExtensionAPI): void {
+	// Other extensions announce "waiting on the human" moments here; we turn them into pings.
+	(process as unknown as NodeJS.EventEmitter).on("pi:attention", (event: AttentionEvent) => {
+		void (async () => {
+			if (!enabled()) return;
+			const config = await loadConfig();
+			if (!config) return;
+			const name = projectName(event.cwd);
+			if (event.kind === "question") {
+				await send(config, {
+					title: `${name} — question`,
+					description: truncate(formatQuestions(event.questions)),
+					color: ORANGE,
+					footer: { text: `askUserQuestion · ${formatTimeout(event.timeoutMs)}` },
+					timestamp: new Date().toISOString(),
+				});
+			} else {
+				await send(config, {
+					title: `${name} — no answer, continuing as AFK`,
+					description: truncate(formatQuestions(event.questions)),
+					color: RED,
+					footer: { text: "askUserQuestion · timed out" },
+					timestamp: new Date().toISOString(),
+				});
+			}
+		})();
+	});
+
 	pi.on("turn_end", async (event, ctx) => {
 		if (!enabled()) return;
 		// Only the user-visible turn matters: skip aborted turns and turns without assistant text.
