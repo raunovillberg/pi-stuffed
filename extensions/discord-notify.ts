@@ -3,7 +3,8 @@
 //
 // Config: ~/.pi/agent/discord-notify.json (chmod 600, holds the webhook URL):
 //   { "webhookUrl": "https://discord.com/api/webhooks/...", "username": "Pi" }
-// Disable for a session with PI_DISCORD_NOTIFY=0 (e.g. headless child agents).
+// Disabled for a session with PI_DISCORD_NOTIFY=0, and automatically in pi-subagents
+// placed children (they carry PI_SUBAGENTS_HERDR_BRIDGE / PI_SUBAGENTS_HERDR_RUN_ID).
 // Send a test ping from a session with /discord-test.
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -56,7 +57,11 @@ async function loadConfig(): Promise<Config | undefined> {
 }
 
 function enabled(): boolean {
-	return process.env.PI_DISCORD_NOTIFY !== "0";
+	if (process.env.PI_DISCORD_NOTIFY === "0") return false;
+	// pi-subagents marks every placed child Pi (Herdr / Herdr Core / Rex panes) with these;
+	// only the orchestrator pings, or a day-run produces one embed per child.
+	if (process.env.PI_SUBAGENTS_HERDR_BRIDGE === "1" || process.env.PI_SUBAGENTS_HERDR_RUN_ID) return false;
+	return true;
 }
 
 function truncate(text: string): string {
