@@ -1,0 +1,128 @@
+// Discord webhook pings for agent activity — the Pi counterpart of zcode-rauno/discord-hook,
+// reduced to the part that matters: "the agent finished, here is what it said".
+//
+// Config: ~/.pi/agent/discord-notify.json (chmod 600, holds the webhook URL):
+//   { "webhookUrl": "https://discord.com/api/webhooks/...", "username": "Pi" }
+// Disable for a session with PI_DISCORD_NOTIFY=0 (e.g. headless child agents).
+// Send a test ping from a session with /discord-test.
+
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import os from "node:os";
+import path from "node:path";
+import fs from "node:fs/promises";
+
+const CONFIG_FILE = process.env.DISCORD_NOTIFY_CONFIG ?? path.join(os.homedir(), ".pi", "agent", "discord-notify.json");
+const MAX_TEXT_CHARS = 1900; // Discord's hard limit is 2000 per embed description
+const FETCH_TIMEOUT_MS = 10_000;
+const GREEN = 0x2ecc71;
+const BLUE = 0x3498db;
+
+interface Config {
+	webhookUrl: string;
+	username?: string;
+}
+
+interface Embed {
+	title: string;
+	description?: string;
+	color: number;
+	footer?: { text: string };
+	timestamp?: string;
+}
+
+async function loadConfig(): Promise<Config | undefined> {
+	try {
+		const raw = await fs.readFile(CONFIG_FILE, "utf8");
+		const parsed = JSON.parse(raw) as Partial<Config>;
+		if (typeof parsed.webhookUrl === "string" && parsed.webhookUrl) return parsed as Config;
+	} catch {
+		// no config: the extension is inert
+	}
+	return undefined;
+}
+
+function enabled(): boolean {
+	return process.env.PI_DISCORD_NOTIFY !== "0";
+}
+
+function truncate(text: string): string {
+	const t = text.trim();
+	return t.length > MAX_TEXT_CHARS ? `${t.slice(0, MAX_TEXT_CHARS - 1)}…` : t;
+}
+
+function textOf(message: { content: unknown }): string {
+	const content = message.content;
+	if (typeof content === "string") return content;
+	if (Array.isArray(content)) {
+		return content
+			.filter((b): b is { type: "text"; text: string } => !!b && typeof b === "object" && (b as { type?: string }).type === "text")
+			.map((b) => b.text)
+			.join("\n");
+	}
+	return "";
+}
+
+async function send(config: Config, embed: Embed): Promise<boolean> {
+	try {
+		const res = await fetch(config.webhookUrl, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ username: config.username ?? "Pi", embeds: [embed] }),
+			signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+		});
+		return res.ok;
+	} catch {
+		return false;
+	}
+}
+
+function projectName(cwd: string): string {
+	return path.basename(cwd) || cwd;
+}
+
+function footerText(cwd: string, model?: string): string {
+	const parts = [cwd];
+	if (model) parts.push(model);
+	const terminal = process.env.HC_TERMINAL_ID;
+	if (terminal) parts.push(`herdr ${terminal}`);
+	return parts.join(" · ");
+}
+
+export default function (pi: ExtensionAPI): void {
+	pi.on("turn_end", async (event, ctx) => {
+		if (!enabled()) return;
+		// Only the user-visible turn matters: skip aborted turns and turns without assistant text.
+		if (event.message.role !== "assistant") return;
+		const text = truncate(textOf(event.message));
+		if (!text) return;
+		const config = await loadConfig();
+		if (!config) return;
+		const name = projectName(ctx.cwd);
+		await send(config, {
+			title: `Pi finished — ${name}`,
+			description: text,
+			color: GREEN,
+			footer: { text: footerText(ctx.cwd, event.message.provider ? `${event.message.provider}/${event.message.model}` : undefined) },
+			timestamp: new Date().toISOString(),
+		});
+	});
+
+	pi.registerCommand("discord-test", {
+		description: "Send a test ping to the configured Discord webhook",
+		handler: async (_args, ctx) => {
+			const config = await loadConfig();
+			if (!config) {
+				ctx.ui.notify(`No Discord webhook configured (${CONFIG_FILE})`, "error");
+				return;
+			}
+			const ok = await send(config, {
+				title: `Pi test ping — ${projectName(ctx.cwd)}`,
+				description: "If you can read this, the webhook works.",
+				color: BLUE,
+				footer: { text: footerText(ctx.cwd) },
+				timestamp: new Date().toISOString(),
+			});
+			ctx.ui.notify(ok ? "Discord test ping sent" : "Discord webhook request failed", ok ? "info" : "error");
+		},
+	});
+}
