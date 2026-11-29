@@ -27,8 +27,16 @@
  *                                calls actually use.
  *   ZAI_QUOTA_URL               override endpoint (default above)
  *   ZAI_QUOTA_REFRESH_MS        poll interval (default 5 min)
+ *
+ * The last response is cached at <agent dir>/zai-quota-cache.json, scoped by a
+ * hash of the key, so every Pi session on this machine shares one fetch per
+ * interval and a new session renders at once. ZAI_QUOTA_CACHE=0 disables it.
  */
 
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 interface QuotaLimit {
@@ -53,6 +61,47 @@ interface QuotaResponse {
 const DEFAULT_URL = "https://api.z.ai/api/monitor/usage/quota/limit";
 const DEFAULT_REFRESH_MS = 5 * 60_000;
 const STATUS_KEY = "zai-quota";
+const CACHE_VERSION = 1;
+
+interface QuotaSnapshot { level: string | null; limits: QuotaLimit[]; at: number }
+interface CacheFile { version: 1; keyHash: string; snapshot: QuotaSnapshot }
+
+/** Where the extension keeps its state; PI_CODING_AGENT_DIR overrides Pi's default agent dir. */
+function cachePath(): string {
+	return path.join(process.env.PI_CODING_AGENT_DIR?.trim() || path.join(os.homedir(), ".pi", "agent"), "zai-quota-cache.json");
+}
+
+function cacheEnabled(): boolean {
+	return env("ZAI_QUOTA_CACHE") !== "0";
+}
+
+function keyHash(key: string): string {
+	return createHash("sha256").update(key).digest("hex").slice(0, 16);
+}
+
+/** The cache is valid for one poll interval; a malformed or foreign-keyed file counts as absent. */
+function readSharedCache(hash: string, maxAgeMs: number): QuotaSnapshot | undefined {
+	try {
+		const parsed = JSON.parse(fs.readFileSync(cachePath(), "utf8")) as Partial<CacheFile>;
+		if (parsed.version !== CACHE_VERSION || parsed.keyHash !== hash || !parsed.snapshot || !Array.isArray(parsed.snapshot.limits)) return undefined;
+		const age = Date.now() - parsed.snapshot.at;
+		return Number.isFinite(age) && age >= 0 && age < maxAgeMs ? parsed.snapshot : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** Best-effort atomic write; a failed write only costs another fetch. */
+function writeSharedCache(hash: string, snapshot: QuotaSnapshot): void {
+	const file = cachePath();
+	try {
+		const tmp = `${file}.${process.pid}.tmp`;
+		fs.writeFileSync(tmp, JSON.stringify({ version: CACHE_VERSION, keyHash: hash, snapshot } satisfies CacheFile));
+		fs.renameSync(tmp, file);
+	} catch {
+		// ignore: the cache is an optimization
+	}
+}
 
 function env(name: string): string | undefined {
 	const v = process.env[name]?.trim();
@@ -137,9 +186,7 @@ function explainHttpError(status: number): string {
 	return `HTTP ${status} from the quota endpoint`;
 }
 
-async function fetchQuota(ctx: AuthContext): Promise<{ level: string | null; limits: QuotaLimit[] }> {
-	const key = await resolveKey(ctx);
-	if (!key) throw new Error("no Z.ai key (env ZAI_API_KEY or Pi's stored zai credential)");
+async function fetchQuotaWith(key: string): Promise<{ level: string | null; limits: QuotaLimit[] }> {
 	const url = env("ZAI_QUOTA_URL") ?? DEFAULT_URL;
 	const res = await fetch(url, {
 		headers: { Authorization: `Bearer ${key}` },
@@ -184,10 +231,14 @@ export default function (pi: ExtensionAPI) {
 		ctx.ui.setStatus(STATUS_KEY, theme.fg(color, `⚡${Math.round(pct)}%`) + theme.fg("dim", reset));
 	};
 
-	const refresh = async (ctx: Parameters<typeof render>[0] & AuthContext) => {
+	const refresh = async (ctx: Parameters<typeof render>[0] & AuthContext, force = false) => {
 		try {
-			const q = await fetchQuota(ctx);
-			snapshot = { ...q, at: Date.now() };
+			const key = await resolveKey(ctx);
+			if (!key) throw new Error("no Z.ai key (env ZAI_API_KEY or Pi's stored zai credential)");
+			const intervalMs = Number(env("ZAI_QUOTA_REFRESH_MS") ?? DEFAULT_REFRESH_MS);
+			const shared = cacheEnabled() && !force ? readSharedCache(keyHash(key), intervalMs) : undefined;
+			snapshot = shared ?? { ...(await fetchQuotaWith(key)), at: Date.now() };
+			if (!shared && cacheEnabled()) writeSharedCache(keyHash(key), snapshot);
 			error = undefined;
 		} catch (e) {
 			error = e instanceof Error ? e.message : String(e);
@@ -267,7 +318,7 @@ export default function (pi: ExtensionAPI) {
 		},
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const refreshNow = (params as { refresh?: boolean }).refresh === true;
-			if (refreshNow || !snapshot) await refresh(ctx as Parameters<typeof refresh>[0]);
+			if (refreshNow || !snapshot) await refresh(ctx as Parameters<typeof refresh>[0], refreshNow);
 			const view = snapshotView();
 			return { content: [{ type: "text", text: JSON.stringify(view, null, 2) }], details: view };
 		},
@@ -276,7 +327,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("zai-quota", {
 		description: "Show Z.ai coding plan quota (add `refresh` to re-fetch)",
 		handler: async (args, ctx) => {
-			if (args.trim() === "refresh") await refresh(ctx);
+			if (args.trim() === "refresh") await refresh(ctx, true);
 			report(ctx);
 		},
 	});
