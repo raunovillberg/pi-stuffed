@@ -14,12 +14,17 @@
  *
  * Footer:  "⚡72% · 4h12m"   (5h window remaining, reset countdown)
  * /zai-quota: full breakdown incl. monthly tool-call bucket and per-model usage
+ * zai_quota tool: the same snapshot for the model itself, from cache (no API
+ *   call unless refresh=true) — each window carries nextResetAt (ISO),
+ *   msUntilReset and resetsIn, so a session can schedule a resume after the
+ *   5-hour prompt window resets instead of guessing.
  *
  * Config (env):
- *   ZAI_API_KEY | Z_AI_API_KEY  API key; overrides Pi's stored credential.
- *                                Default: the `zai` provider key from Pi's auth
- *                                store (~/.pi/agent/auth.json), via ctx.modelRegistry,
- *                                so placed/headless children of this Pi show quota too.
+ *   ZAI_API_KEY | Z_AI_API_KEY  API key; fallback only. The `zai` key from Pi's
+ *                                auth store (~/.pi/agent/auth.json) is used first, via
+ *                                ctx.modelRegistry, so placed/headless children show
+ *                                quota too and the footer tracks the key the model
+ *                                calls actually use.
  *   ZAI_QUOTA_URL               override endpoint (default above)
  *   ZAI_QUOTA_REFRESH_MS        poll interval (default 5 min)
  */
@@ -41,6 +46,7 @@ interface QuotaLimit {
 interface QuotaResponse {
 	code: number;
 	msg?: string;
+	success?: boolean;
 	data?: { level?: string; limits?: QuotaLimit[] };
 }
 
@@ -96,15 +102,39 @@ interface AuthContext {
 	modelRegistry?: { getProviderAuth(provider: string): Promise<{ auth?: { apiKey?: string } } | undefined> };
 }
 
-/** Env wins (explicit override); otherwise the key Pi itself uses for the `zai` provider. */
+/**
+ * Pi's stored `zai` credential comes first, so the footer tracks the key the session's model
+ * calls are actually making (a stale exported ZAI_API_KEY in a long-lived process then cannot
+ * show a false "revoked" state). Env ZAI_API_KEY / Z_AI_API_KEY is the fallback for sessions
+ * with no stored credential, e.g. a child whose Pi profile has none.
+ */
 async function resolveKey(ctx: AuthContext): Promise<string | undefined> {
-	const fromEnv = env("ZAI_API_KEY") ?? env("Z_AI_API_KEY");
-	if (fromEnv) return fromEnv;
 	try {
-		return (await ctx.modelRegistry?.getProviderAuth("zai"))?.auth?.apiKey?.trim() || undefined;
+		const stored = (await ctx.modelRegistry?.getProviderAuth("zai"))?.auth?.apiKey?.trim();
+		if (stored) return stored;
 	} catch {
-		return undefined;
+		// fall through to the environment
 	}
+	return env("ZAI_API_KEY") ?? env("Z_AI_API_KEY");
+}
+
+/** Z.ai replies HTTP 200 with `{ code, msg, success:false }` and a Chinese `msg`; turn that into something an English reader can act on. */
+function explainQuotaError(body: QuotaResponse, httpStatus: number): string {
+	const code = body.code;
+	// Observed codes only; anything else falls through to a generic, still-English message.
+	const known: Record<number, string> = {
+		1000: "authentication failed: the Z.ai key was rejected (revoked, invalid, or wrong plan) — update ~/.pi/agent/auth.json or ZAI_API_KEY",
+	};
+	const latin = body.msg && /^[\x20-\x7e]*$/u.test(body.msg);
+	const detail = latin && body.msg ? body.msg.replace(/[。.!]+$/u, "") : undefined;
+	return known[code] ?? (detail ? `Z.ai error ${code}: ${detail}` : `Z.ai error ${code}${body.msg ? " (non-English message suppressed)" : ""}`);
+}
+
+function explainHttpError(status: number): string {
+	if (status === 401 || status === 403) return `HTTP ${status}: the Z.ai key was rejected (revoked, invalid, or wrong plan) — update ~/.pi/agent/auth.json or ZAI_API_KEY`;
+	if (status === 429) return `HTTP 429: rate limited by the quota endpoint; it will recover`;
+	if (status >= 500) return `HTTP ${status}: Z.ai quota endpoint is unavailable; it will recover`;
+	return `HTTP ${status} from the quota endpoint`;
 }
 
 async function fetchQuota(ctx: AuthContext): Promise<{ level: string | null; limits: QuotaLimit[] }> {
@@ -115,9 +145,9 @@ async function fetchQuota(ctx: AuthContext): Promise<{ level: string | null; lim
 		headers: { Authorization: `Bearer ${key}` },
 		signal: AbortSignal.timeout(15_000),
 	});
-	if (!res.ok) throw new Error(`HTTP ${res.status}`);
+	if (!res.ok) throw new Error(explainHttpError(res.status));
 	const body = (await res.json()) as QuotaResponse;
-	if (body.code !== 200 && body.code !== 0) throw new Error(body.msg ?? `code ${body.code}`);
+	if (body.success === false || (body.code !== 200 && body.code !== 0)) throw new Error(explainQuotaError(body, res.status));
 	if (!body.data?.limits) throw new Error("unexpected response");
 	return { level: body.data.level ?? null, limits: body.data.limits };
 }
@@ -196,6 +226,51 @@ export default function (pi: ExtensionAPI) {
 		if (timer) clearInterval(timer);
 		if (ticker) clearInterval(ticker);
 		timer = ticker = undefined;
+	});
+
+	/** Model-facing view of the cached snapshot: numbers and ISO times first, no bars. */
+	const snapshotView = () => {
+		if (error) return { ok: false as const, error };
+		if (!snapshot) return { ok: false as const, error: "no snapshot yet; call again with refresh: true" };
+		const now = Date.now();
+		const windows = snapshot.limits.map((limit) => {
+			const remaining = remainingPct(limit);
+			const kind = limit.type === "TOKENS_LIMIT" ? `${windowLabel(limit)} prompt window` : `${windowLabel(limit)} ${limit.type.toLowerCase().replace(/_limit$/, "")}`;
+			return {
+				kind,
+				type: limit.type,
+				unit: limit.unit,
+				number: limit.number,
+				remainingPct: remaining,
+				...(remaining === null ? { remaining: limit.remaining ?? limit.currentValue ?? null } : {}),
+				nextResetAt: limit.nextResetTime ? new Date(limit.nextResetTime).toISOString() : null,
+				msUntilReset: limit.nextResetTime ? Math.max(0, limit.nextResetTime - now) : null,
+				resetsIn: limit.nextResetTime ? formatDuration(limit.nextResetTime - now) : null,
+			};
+		});
+		const fiveHour = windows.find((w) => w.type === "TOKENS_LIMIT" && w.unit === 3 && w.number === 5) ?? null;
+		return { ok: true as const, planLevel: snapshot.level, fetchedAt: new Date(snapshot.at).toISOString(), ageMs: now - snapshot.at, fiveHourWindow: fiveHour, windows };
+	};
+
+	pi.registerTool({
+		name: "zai_quota",
+		label: "Z.ai quota",
+		description:
+			"Read the Z.ai coding-plan quota snapshot this session's ⚡ footer already holds. Served from cache (polls every few minutes), so it costs no API call unless refresh=true. " +
+			"Use fiveHourWindow.nextResetAt (ISO) / msUntilReset / resetsIn to time a resume a few minutes after the 5-hour prompt window resets when the plan runs low, instead of guessing. " +
+			"remainingPct is the share LEFT in each window.",
+		promptSnippet: "zai_quota: cached Z.ai coding-plan quota incl. the 5h window's next reset time (refresh=true to re-fetch)",
+		parameters: {
+			type: "object",
+			properties: { refresh: { type: "boolean", description: "Re-fetch from Z.ai now instead of returning the cached snapshot." } },
+			additionalProperties: false,
+		},
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const refreshNow = (params as { refresh?: boolean }).refresh === true;
+			if (refreshNow || !snapshot) await refresh(ctx as Parameters<typeof refresh>[0]);
+			const view = snapshotView();
+			return { content: [{ type: "text", text: JSON.stringify(view, null, 2) }], details: view };
+		},
 	});
 
 	pi.registerCommand("zai-quota", {
