@@ -1,5 +1,7 @@
 // Discord webhook pings for agent activity — the Pi counterpart of zcode-rauno/discord-hook,
 // reduced to the part that matters: "the agent finished, here is what it said".
+// Also relays "pi:attention" process events: open questions and AFK timeouts
+// (the askuserquestion fork) and quota cap / low / stall / resume moments (zai-quota).
 //
 // Config: ~/.pi/agent/discord-notify.json (chmod 600, holds the webhook URL):
 //   { "webhookUrl": "https://discord.com/api/webhooks/...", "username": "Pi" }
@@ -20,10 +22,30 @@ const ORANGE = 0xe67e22;
 const RED = 0xe74c3c;
 const BLUE = 0x3498db;
 
-/** Emitted on `process` by other extensions (e.g. the askuserquestion fork) when the agent waits on the human. */
+/** Emitted on `process` by other extensions when the agent waits on the human or the quota bites (the askuserquestion fork, zai-quota). */
 type AttentionEvent =
 	| { kind: "question"; cwd: string; questions: QuestionSummary[]; timeoutMs: number }
-	| { kind: "question-timeout"; cwd: string; questions: QuestionSummary[] };
+	| { kind: "question-timeout"; cwd: string; questions: QuestionSummary[] }
+	| { kind: "quota-cap" | "quota-low" | "quota-stall" | "quota-resume"; cwd: string; remainingPct: number | null; resetAt?: number | null; fireAt?: number | null; rearms?: number; gaveUp?: boolean };
+
+/** How a quota event reads in the ping's description line; `fireAt` is the automatic wake, if any. */
+function describeQuota(event: AttentionEvent, clock: (ms: number) => string): string {
+	if (event.kind !== "quota-cap" && event.kind !== "quota-low" && event.kind !== "quota-stall" && event.kind !== "quota-resume") return "";
+	const left = event.remainingPct === null ? "quota unreadable" : `${Math.round(event.remainingPct)}% left`;
+	const wake = event.fireAt ? ` Auto-resume wakes the session at ${clock(event.fireAt)}.` : "";
+	switch (event.kind) {
+		case "quota-cap":
+			return `The 5-hour quota window is spent (${left}${event.resetAt ? `; resets ${clock(event.resetAt)}` : ""}). A run was stopped by the cap.${wake || " Auto-resume is off: nothing will wake the session."}`;
+		case "quota-low":
+			return `The 5-hour quota window is down to ${left} while the session is active.${wake}`;
+		case "quota-stall":
+			return event.gaveUp
+				? `At the wake-up time the 5-hour window still showed ${left}; auto-resume gave up after ${event.rearms} re-arms. Nothing will wake the session.`
+				: `At the wake-up time the 5-hour window still showed ${left}.${wake}`;
+		case "quota-resume":
+			return `The 5-hour quota window has reset (${left}); the session is being woken to resume what the cap stopped.`;
+	}
+}
 
 interface QuestionSummary {
 	header: string;
@@ -118,6 +140,17 @@ function formatTimeout(timeoutMs: number): string {
 	return `no answer in ${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
 }
 
+function clock(ms: number): string {
+	return new Date(ms).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+}
+
+const QUOTA_PING: Record<"quota-cap" | "quota-low" | "quota-stall" | "quota-resume", { title: string; color: number }> = {
+	"quota-cap": { title: "quota cap", color: RED },
+	"quota-low": { title: "quota low", color: ORANGE },
+	"quota-stall": { title: "quota still spent", color: RED },
+	"quota-resume": { title: "quota window reset", color: GREEN },
+};
+
 export default function (pi: ExtensionAPI): void {
 	// Other extensions announce "waiting on the human" moments here; we turn them into pings.
 	(process as unknown as NodeJS.EventEmitter).on("pi:attention", (event: AttentionEvent) => {
@@ -134,12 +167,21 @@ export default function (pi: ExtensionAPI): void {
 					footer: { text: `askUserQuestion · ${formatTimeout(event.timeoutMs)}` },
 					timestamp: new Date().toISOString(),
 				});
-			} else {
+			} else if (event.kind === "question-timeout") {
 				await send(config, {
 					title: `${name} — no answer, continuing as AFK`,
 					description: truncate(formatQuestions(event.questions)),
 					color: RED,
 					footer: { text: "askUserQuestion · timed out" },
+					timestamp: new Date().toISOString(),
+				});
+			} else {
+				const ping = QUOTA_PING[event.kind];
+				await send(config, {
+					title: `${name} — ${ping.title}`,
+					description: truncate(describeQuota(event, clock)),
+					color: ping.color,
+					footer: { text: "zai-quota · auto-resume" },
 					timestamp: new Date().toISOString(),
 				});
 			}
